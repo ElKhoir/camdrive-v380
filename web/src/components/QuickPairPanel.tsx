@@ -11,7 +11,13 @@ import {
 import { MagicCard } from '@/components/ui/magic-card';
 import { ShimmerButton } from '@/components/ui/shimmer-button';
 import { BlurFade } from '@/components/ui/blur-fade';
-import { apiFetch, type DiscoveredDevice, type WifiInfo } from '@/lib/api';
+import {
+  apiFetch,
+  discoverCamerasHybrid,
+  isRemoteApiBase,
+  type DiscoveredDevice,
+  type WifiInfo,
+} from '@/lib/api';
 import { cn } from '@/lib/utils';
 
 interface QuickPairPanelProps {
@@ -26,6 +32,8 @@ export function QuickPairPanel({ onAdded, onToast }: QuickPairPanelProps) {
   const [scanning, setScanning] = useState(false);
   const [devices, setDevices] = useState<DiscoveredDevice[]>([]);
   const [wifi, setWifi] = useState<WifiInfo | null>(null);
+  const [viaLocalBridge, setViaLocalBridge] = useState(false);
+  const [bridgeOffline, setBridgeOffline] = useState(false);
 
   const [name, setName] = useState('');
   const [deviceId, setDeviceId] = useState('');
@@ -38,19 +46,28 @@ export function QuickPairPanel({ onAdded, onToast }: QuickPairPanelProps) {
   const runScan = async () => {
     setScanning(true);
     try {
-      const res = await apiFetch<{ devices: DiscoveredDevice[]; wifi: WifiInfo }>('/api/discover');
+      const res = await discoverCamerasHybrid();
       setDevices(res.devices || []);
       setWifi(res.wifi || null);
-      if (res.wifi?.isCameraHotspot && res.wifi.hotspotDeviceId) {
+      setViaLocalBridge(res.viaLocalBridge);
+      setBridgeOffline(res.bridgeOffline);
+
+      if (res.bridgeOffline) {
+        onToast('Mode Cloud aktif. Buka dari PC dengan Bridge Wi-Fi lokal atau gunakan tab ID Kamera / Cloud.');
+      } else if (res.wifi?.isCameraHotspot && res.wifi.hotspotDeviceId) {
         setMode('hotspot');
         setDeviceId(res.wifi.hotspotDeviceId);
         setIp('192.168.1.1');
         if (!name) setName(`Kamera ${res.wifi.hotspotDeviceId.slice(-4)}`);
         onToast(`Hotspot kamera ${res.wifi.ssid} terdeteksi otomatis!`);
       } else if (res.devices.length > 0) {
-        onToast(`Ditemukan ${res.devices.length} kamera V380 di jaringan Wi-Fi`);
+        onToast(`Ditemukan ${res.devices.length} kamera V380 di Wi-Fi ${res.wifi?.ssid || 'lokal'}!`);
       } else {
-        onToast('Scan selesai. Pastikan kamera & PC di Wi-Fi atau Hotspot MV yang sama.');
+        onToast(
+          res.wifi?.ssid
+            ? `Scan Wi-Fi "${res.wifi.ssid}" selesai. Pastikan kamera V380 menyala di Wi-Fi yang sama.`
+            : 'Scan selesai. Pastikan kamera & PC di Wi-Fi atau Hotspot MV yang sama.'
+        );
       }
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Gagal memindai jaringan');
@@ -67,6 +84,7 @@ export function QuickPairPanel({ onAdded, onToast }: QuickPairPanelProps) {
     setDeviceId(dev.deviceId);
     setIp(dev.ip);
     setName(`Kamera ${dev.deviceId.slice(-4)}`);
+    setUsername(dev.deviceId);
     setMode(dev.connectionType === 'hotspot' ? 'hotspot' : 'wifi');
   };
 
@@ -78,15 +96,16 @@ export function QuickPairPanel({ onAdded, onToast }: QuickPairPanelProps) {
     }
     setSubmitting(true);
     try {
+      const useCloudRelay = mode === 'cloud' || isRemoteApiBase();
       await apiFetch('/api/cameras', {
         method: 'POST',
         body: JSON.stringify({
           name: name.trim() || `Kamera ${deviceId.slice(-4)}`,
           deviceId: deviceId.trim(),
-          ip: mode === 'cloud' ? '' : (ip.trim() || (mode === 'hotspot' ? '192.168.1.1' : '')),
-          username: username.trim() || 'admin',
+          ip: useCloudRelay ? '' : (ip.trim() || (mode === 'hotspot' ? '192.168.1.1' : '')),
+          username: username.trim() || deviceId.trim() || 'admin',
           password,
-          source: mode === 'wifi' ? 'lan' : mode,
+          source: useCloudRelay ? 'cloud' : (mode === 'wifi' ? 'lan' : mode),
           record24x7,
         }),
       });
@@ -177,6 +196,23 @@ export function QuickPairPanel({ onAdded, onToast }: QuickPairPanelProps) {
                     Wi-Fi PC saat ini:{' '}
                     <span className="font-mono text-emerald-300">{wifi.ssid}</span>
                     {wifi.isCameraHotspot && ' (Hotspot Kamera Terdeteksi!)'}
+                    {viaLocalBridge && (
+                      <span className="ml-2 inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                        Bridge Wi-Fi Lokal Aktif
+                      </span>
+                    )}
+                  </span>
+                ) : bridgeOffline ? (
+                  <span>
+                    Bridge Wi-Fi lokal tidak terdeteksi di perangkat ini — pilih tab{' '}
+                    <button
+                      type="button"
+                      onClick={() => setMode('cloud')}
+                      className="font-medium text-emerald-400 underline underline-offset-2"
+                    >
+                      ID Kamera / Cloud
+                    </button>{' '}
+                    untuk sambung langsung 24 jam.
                   </span>
                 ) : (
                   'Pastikan PC terhubung ke Wi-Fi rumah atau hotspot MVxxxxxxxx kamera.'
