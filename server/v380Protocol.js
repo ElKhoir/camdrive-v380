@@ -412,15 +412,31 @@ export class V380Session extends EventEmitter {
       this.communicationVersion = negotiatedSv;
     }
 
+    const resp401Result = resp401.readInt32LE(4);
+    const resp401Hex = resp401.subarray(0, Math.min(resp401.length, 48)).toString('hex');
     console.log(
-      `[V380:${this.deviceId}] StreamLogin OK (${this.source}) sv=${negotiatedSv} commVer=${this.communicationVersion} result=${resp401.readInt32LE(4)} size=${this.frameWidth}x${this.frameHeight} respLen=${resp401.length}`
+      `[V380:${this.deviceId}] StreamLogin OK (${this.source}) sv=${negotiatedSv} commVer=${this.communicationVersion} result=${resp401Result} size=${this.frameWidth}x${this.frameHeight} respLen=${resp401.length} hex=${resp401Hex}`
     );
 
-    // Start stream (cmd 303)
-    const cmd303 = Buffer.alloc(256);
-    cmd303.writeUInt32LE(303, 0);
-    cmd303.writeUInt16LE(0x3001, 4);
-    connectedSock.write(cmd303);
+    // Start stream (cmd 303):
+    // In prsyahmi/v380, cmd303 offset 4 is uint32_t = loginResp.v21 (e.g. 1001/402/100).
+    // Newer LAN cameras sometimes expect 0x3001 (12289).
+    const sendStart = (val, label) => {
+      if (!connectedSock || connectedSock.destroyed) return;
+      const cmd303 = Buffer.alloc(256);
+      cmd303.writeUInt32LE(303, 0);
+      cmd303.writeUInt32LE(val >>> 0, 4);
+      console.log(`[V380:${this.deviceId}] Send cmd303 (${label}) val=${val} (0x${(val >>> 0).toString(16)})`);
+      try {
+        connectedSock.write(cmd303);
+      } catch {}
+    };
+
+    if (this.source === 'cloud' && resp401Result > 0) {
+      sendStart(resp401Result, 'v21');
+    } else {
+      sendStart(0x3001, '0x3001');
+    }
 
     this.lastFrameAt = Date.now();
     this.emit('status', {
@@ -432,7 +448,7 @@ export class V380Session extends EventEmitter {
       encrypted: Boolean(this.aesKey),
     });
 
-    this._attachFrameParser(connectedSock);
+    this._attachFrameParser(connectedSock, sendStart, resp401Result);
   }
 
   _findStartCode(buf) {
@@ -483,7 +499,7 @@ export class V380Session extends EventEmitter {
     return tryMode(order[0]);
   }
 
-  _attachFrameParser(sock) {
+  _attachFrameParser(sock, sendStart, resp401Result) {
     let rxBuf = Buffer.alloc(0);
     let videoFrags = [];
     let videoTotal = 0;
@@ -494,6 +510,36 @@ export class V380Session extends EventEmitter {
     let loggedFirstRx = false;
     let loggedFirstPkt = false;
     let loggedFirstDrop = false;
+
+    const retryTimers = [];
+    const clearRetries = () => {
+      while (retryTimers.length) clearTimeout(retryTimers.pop());
+    };
+    if (typeof sendStart === 'function') {
+      retryTimers.push(
+        setTimeout(() => {
+          if (this.running && totalRxBytes === 0 && !sock.destroyed) {
+            sendStart(resp401Result === 0x3001 ? 1001 : 0x3001, 'fallback-0x3001');
+          }
+        }, 3000)
+      );
+      retryTimers.push(
+        setTimeout(() => {
+          if (this.running && totalRxBytes === 0 && !sock.destroyed) {
+            sendStart(0x1001, 'fallback-0x1001');
+          }
+        }, 6500)
+      );
+      retryTimers.push(
+        setTimeout(() => {
+          if (this.running && totalRxBytes === 0 && !sock.destroyed) {
+            sendStart(1, 'fallback-1');
+          }
+        }, 10000)
+      );
+    }
+    sock.once('data', () => clearRetries());
+    sock.once('close', () => clearRetries());
 
     const processBuffer = () => {
       while (rxBuf.length >= 12) {
