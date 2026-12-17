@@ -322,7 +322,7 @@ export class V380Session extends EventEmitter {
       if (res.ok) {
         this.negotiatedVariant = v;
         console.log(
-          `[V380:${this.deviceId}] Auth OK (${v.label}) ticket=${this.authTicket} deviceVersion=${this.deviceVersion}`
+          `[V380:${this.deviceId}] Auth OK (${v.label}) ticket=${this.authTicket} sessionId=${this.sessionId} deviceVersion=${this.deviceVersion}`
         );
         return;
       }
@@ -369,27 +369,36 @@ export class V380Session extends EventEmitter {
       } else {
         cmd301.writeUInt32LE(1022, 4);
         const hostBuf = Buffer.from(`${this.deviceId}.nvdvr.net`, 'ascii');
-        hostBuf.copy(cmd301, 8, 0, Math.min(hostBuf.length, 50));
-        cmd301.writeUInt32LE(this.port >>> 0, 58);
+        hostBuf.copy(cmd301, 8, 0, Math.min(hostBuf.length, 32));
+        cmd301.writeUInt16LE(this.port & 0xffff, 58);
+        cmd301.writeUInt16LE(0, 60);
         cmd301.writeUInt32LE(this.deviceId >>> 0, 62);
         cmd301.writeUInt32LE(this.authTicket >>> 0, 66);
         cmd301.writeUInt32LE(this.sessionId >>> 0, 70);
-        cmd301.writeUInt32LE(this.quality, 74);
+        cmd301.writeUInt32LE(0, 74);
         cmd301[78] = sv;
-        cmd301.writeUInt32LE(1, 79);
+        cmd301.writeUInt32LE(0x1001, 79);
+        cmd301.writeUInt32LE(this.quality ? 1 : 0, 83);
       }
 
       sock.write(cmd301);
-      const resp = await readSocketBytes(sock, 412, 5000);
+      const resp = await readSocketBytes(sock, 16, 5000);
       if (resp.length >= 8 && resp.readUInt32LE(0) === 401) {
         const result = resp.readInt32LE(4);
-        if (result !== -11 && result !== -12) {
+        const accepted =
+          this.source === 'cloud'
+            ? (result === 1001 || result === 402)
+            : (result !== -11 && result !== -12 && result !== 100);
+        if (accepted) {
           connectedSock = sock;
           resp401 = resp;
           negotiatedSv = sv;
           break;
         }
-        console.log(`[V380:${this.deviceId}] StreamLogin sv=${sv} rejected result=${result}`);
+        const rejHex = resp.subarray(0, Math.min(resp.length, 32)).toString('hex');
+        console.log(`[V380:${this.deviceId}] StreamLogin (${this.source}) sv=${sv} rejected result=${result} len=${resp.length} hex=${rejHex}`);
+      } else {
+        console.log(`[V380:${this.deviceId}] StreamLogin (${this.source}) sv=${sv} bad resp len=${resp.length} hex=${resp.subarray(0, 16).toString('hex')}`);
       }
       try { sock.destroy(); } catch {}
     }
