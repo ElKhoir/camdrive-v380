@@ -124,8 +124,12 @@ class CameraWorker {
       }
     });
 
-    this.v380.on('video', (nalBuf) => {
-      if (!this.mjpegProc) this._ensureMjpegDecoder('pipe');
+    this.v380.on('video', (nalBuf, meta) => {
+      if (!this.detectedCodec) {
+        this.detectedCodec = this._detectAnnexBCodec(nalBuf);
+        console.log(`[CamDrive:${this.camera.deviceId}] First NAL received len=${nalBuf.length} isIFrame=${Boolean(meta?.isIFrame)} codec=${this.detectedCodec}`);
+      }
+      if (!this.mjpegProc) this._ensureMjpegDecoder('pipe', this.detectedCodec);
       if (this.camera.record24x7 && !this.recProc) this._ensureRecorder('pipe');
       if (this.mjpegProc?.stdin?.writable) {
         try { this.mjpegProc.stdin.write(nalBuf); } catch {}
@@ -138,6 +142,25 @@ class CameraWorker {
     this.v380.start();
   }
 
+  _detectAnnexBCodec(buf) {
+    let idx = 0;
+    if (buf.length >= 4 && buf[0] === 0 && buf[1] === 0 && buf[2] === 0 && buf[3] === 1) idx = 4;
+    else if (buf.length >= 3 && buf[0] === 0 && buf[1] === 0 && buf[2] === 1) idx = 3;
+    else return 'auto';
+    const b = buf[idx];
+    const hevcType = (b >> 1) & 0x3f;
+    // HEVC VPS=32, SPS=33, PPS=34, IDR=19/20
+    if (hevcType === 32 || hevcType === 33 || hevcType === 34 || hevcType === 19 || hevcType === 20) {
+      return 'hevc';
+    }
+    const avcType = b & 0x1f;
+    // H.264 SPS=7, PPS=8, IDR=5
+    if (avcType === 7 || avcType === 8 || avcType === 5) {
+      return 'h264';
+    }
+    return 'auto';
+  }
+
   _startRtspPipeline() {
     this.status.state = 'connecting';
     this.status.message = 'Menghubungkan stream RTSP...';
@@ -147,17 +170,25 @@ class CameraWorker {
     }
   }
 
-  _ensureMjpegDecoder(mode) {
+  _ensureMjpegDecoder(mode, codec = 'auto') {
     if (this.mjpegProc) return;
 
+    const codecArgs = codec === 'h264' || codec === 'hevc' ? ['-f', codec] : [];
     const inputArgs =
       mode === 'rtsp'
         ? ['-rtsp_transport', 'tcp', '-i', this.camera.rtspUrl]
-        : ['-fflags', 'nobuffer', '-flags', 'low_delay', '-probesize', '32768', '-analyzeduration', '100000', '-i', 'pipe:0'];
+        : [
+            '-fflags', 'nobuffer+discardcorrupt',
+            '-flags', 'low_delay',
+            '-probesize', '500000',
+            '-analyzeduration', '1000000',
+            ...codecArgs,
+            '-i', 'pipe:0',
+          ];
 
     const args = [
       '-hide_banner',
-      '-loglevel', 'error',
+      '-loglevel', 'warning',
       ...inputArgs,
       '-vf', 'fps=12,scale=960:-2',
       '-q:v', '6',
@@ -170,12 +201,21 @@ class CameraWorker {
     this.mjpegProc = proc;
     this.jpegBuf = Buffer.alloc(0);
 
+    let errLines = 0;
+    proc.stderr.on('data', (chunk) => {
+      if (errLines < 8) {
+        errLines += 1;
+        console.log(`[FFmpeg:${this.camera.deviceId}] ${chunk.toString('utf8').trim().slice(0, 240)}`);
+      }
+    });
+
     proc.stdout.on('data', (chunk) => {
       this.jpegBuf = this.jpegBuf.length === 0 ? chunk : Buffer.concat([this.jpegBuf, chunk]);
       this._extractJpegs();
     });
 
-    proc.on('close', () => {
+    proc.on('close', (code) => {
+      console.log(`[FFmpeg:${this.camera.deviceId}] decoder exited code=${code}`);
       if (this.mjpegProc === proc) {
         this.mjpegProc = null;
         if (this.camera.enabled && this.camera.source === 'rtsp') {
