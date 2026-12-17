@@ -122,6 +122,63 @@ export function buildApiUrl(path: string): string {
   return base ? `${base}${path}` : path;
 }
 
+export function isRemoteApiBase(): boolean {
+  const base = getApiBase();
+  if (!base) return false;
+  return !/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i.test(base);
+}
+
+const LOCAL_BRIDGE_HOST = '127.0.0.1';
+const LOCAL_BRIDGE_PORT = 7860;
+
+export interface HybridDiscoverResult {
+  devices: DiscoveredDevice[];
+  wifi: WifiInfo | null;
+  viaLocalBridge: boolean;
+  bridgeOffline: boolean;
+}
+
+export async function discoverCamerasHybrid(): Promise<HybridDiscoverResult> {
+  if (!isRemoteApiBase()) {
+    const res = await apiFetch<{ devices: DiscoveredDevice[]; wifi: WifiInfo }>('/api/discover');
+    return {
+      devices: res.devices || [],
+      wifi: res.wifi || null,
+      viaLocalBridge: false,
+      bridgeOffline: false,
+    };
+  }
+
+  // When frontend runs on Vercel + Render Cloud, probe the local PC Wi-Fi Bridge first
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    const bridgeOrigin = `${window.location.protocol === 'https:' ? 'http' : 'http'}://${LOCAL_BRIDGE_HOST}:${LOCAL_BRIDGE_PORT}`;
+    const res = await fetch(`${bridgeOrigin}/api/discover`, {
+      signal: ctrl.signal,
+    });
+    clearTimeout(timer);
+    if (res.ok) {
+      const data = await res.json();
+      return {
+        devices: data.devices || [],
+        wifi: data.wifi || null,
+        viaLocalBridge: true,
+        bridgeOffline: false,
+      };
+    }
+  } catch {
+    // Local PC Bridge not running on this device (e.g. opened from mobile)
+  }
+
+  return {
+    devices: [],
+    wifi: null,
+    viaLocalBridge: false,
+    bridgeOffline: true,
+  };
+}
+
 export function getSavedPin(): string {
   return localStorage.getItem(PIN_KEY) || '';
 }
