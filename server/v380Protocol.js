@@ -354,6 +354,7 @@ export class V380Session extends EventEmitter {
     let connectedSock = null;
     let resp401 = null;
 
+    let negotiatedSv = 20;
     for (const sv of streamVersions) {
       const sock = await connectTcp(this.activeHost, this.port, 5000);
       const cmd301 = Buffer.alloc(256);
@@ -385,6 +386,7 @@ export class V380Session extends EventEmitter {
         if (result !== -11 && result !== -12) {
           connectedSock = sock;
           resp401 = resp;
+          negotiatedSv = sv;
           break;
         }
         console.log(`[V380:${this.deviceId}] StreamLogin sv=${sv} rejected result=${result}`);
@@ -397,12 +399,22 @@ export class V380Session extends EventEmitter {
     }
 
     this.streamSocket = connectedSock;
+    this.detectedDecryptMode = null;
 
-    if (this.source === 'lan' && resp401.length >= 25) {
-      this.communicationVersion = resp401.readUInt16LE(8);
-      this.frameWidth = resp401.readUInt32LE(10) || 1280;
-      this.frameHeight = resp401.readUInt32LE(14) || 720;
+    if (resp401.length >= 25) {
+      const respCommVer = resp401.readUInt16LE(8);
+      const w = resp401.readUInt32LE(10);
+      const h = resp401.readUInt32LE(14);
+      this.communicationVersion = respCommVer || negotiatedSv;
+      if (w >= 160 && w <= 4096) this.frameWidth = w;
+      if (h >= 120 && h <= 3072) this.frameHeight = h;
+    } else {
+      this.communicationVersion = negotiatedSv;
     }
+
+    console.log(
+      `[V380:${this.deviceId}] StreamLogin OK (${this.source}) sv=${negotiatedSv} commVer=${this.communicationVersion} result=${resp401.readInt32LE(4)} size=${this.frameWidth}x${this.frameHeight} respLen=${resp401.length}`
+    );
 
     // Start stream (cmd 303)
     const cmd303 = Buffer.alloc(256);
@@ -423,12 +435,65 @@ export class V380Session extends EventEmitter {
     this._attachFrameParser(connectedSock);
   }
 
+  _findStartCode(buf) {
+    const searchEnd = Math.min(24, buf.length - 3);
+    for (let i = 0; i < searchEnd; i += 1) {
+      if (buf[i] === 0 && buf[i + 1] === 0 && buf[i + 2] === 1) {
+        return i > 0 && buf[i - 1] === 0 ? i - 1 : i;
+      }
+    }
+    return -1;
+  }
+
+  _decryptVideoAuto(rawMedia) {
+    if (!this.aesKey) {
+      return { buf: Buffer.from(rawMedia), mode: 'plain', scPos: this._findStartCode(rawMedia) };
+    }
+
+    const tryMode = (mode) => {
+      const copy = Buffer.from(rawMedia);
+      if (mode === 'pre2k') decryptMediaPre2k(copy, this.aesKey);
+      else if (mode === 'stride80') decryptVideoFrame(copy, this.aesKey);
+      const scPos = this._findStartCode(copy);
+      const hasJpeg = scPos < 0 && copy.indexOf(JPEG_SOI) >= 0;
+      return { buf: copy, mode, scPos, ok: scPos >= 0 || hasJpeg };
+    };
+
+    if (this.detectedDecryptMode) {
+      const res = tryMode(this.detectedDecryptMode);
+      if (res.ok) return res;
+    }
+
+    const order =
+      this.communicationVersion === 21
+        ? ['pre2k', 'stride80', 'plain']
+        : ['stride80', 'pre2k', 'plain'];
+
+    for (const m of order) {
+      const res = tryMode(m);
+      if (res.ok) {
+        if (this.detectedDecryptMode !== m) {
+          this.detectedDecryptMode = m;
+          console.log(`[V380:${this.deviceId}] Auto-detected video decrypt mode=${m} (scPos=${res.scPos})`);
+        }
+        return res;
+      }
+    }
+
+    return tryMode(order[0]);
+  }
+
   _attachFrameParser(sock) {
     let rxBuf = Buffer.alloc(0);
     let videoFrags = [];
     let videoTotal = 0;
     let audioFrags = [];
     let audioTotal = 0;
+    let totalRxBytes = 0;
+    let decodedVideoFrames = 0;
+    let loggedFirstRx = false;
+    let loggedFirstPkt = false;
+    let loggedFirstDrop = false;
 
     const processBuffer = () => {
       while (rxBuf.length >= 12) {
@@ -446,6 +511,13 @@ export class V380Session extends EventEmitter {
         const totalFrame = rxBuf.readUInt16LE(3);
         const curFrame = rxBuf.readUInt16LE(5);
         const payLen = rxBuf.readUInt16LE(7);
+
+        if (!loggedFirstPkt) {
+          loggedFirstPkt = true;
+          console.log(
+            `[V380:${this.deviceId}] First 0x7f pkt type=0x${type.toString(16)} total=${totalFrame} cur=${curFrame} payLen=${payLen} hdr=${rxBuf.subarray(0, 12).toString('hex')}`
+          );
+        }
 
         if (payLen === 0 || payLen > 20000 || totalFrame === 0 || curFrame >= totalFrame) {
           rxBuf = rxBuf.subarray(1);
@@ -470,14 +542,8 @@ export class V380Session extends EventEmitter {
           videoFrags = [];
           if (full.length <= 16) continue;
 
-          const media = Buffer.from(full.subarray(16));
-          if (this.aesKey) {
-            if (this.communicationVersion === 21) {
-              decryptMediaPre2k(media, this.aesKey);
-            } else {
-              decryptVideoFrame(media, this.aesKey);
-            }
-          }
+          const rawMedia = full.subarray(16);
+          const { buf: media, scPos } = this._decryptVideoAuto(rawMedia);
 
           // Native MJPEG frame (0x09)
           if (type === 0x09) {
@@ -485,33 +551,32 @@ export class V380Session extends EventEmitter {
             const eoi = soi >= 0 ? media.lastIndexOf(JPEG_EOI) : -1;
             if (soi >= 0 && eoi > soi) {
               const jpeg = Buffer.from(media.subarray(soi, eoi + 2));
+              decodedVideoFrames += 1;
               this.lastFrameAt = Date.now();
               this.emit('mjpeg', jpeg);
             }
             continue;
           }
 
-          // Locate Annex-B H.264 / H.265 start code within first 16 bytes
-          let scPos = -1;
-          const searchEnd = Math.min(16, media.length - 3);
-          for (let i = 0; i < searchEnd; i += 1) {
-            if (media[i] === 0 && media[i + 1] === 0 && media[i + 2] === 1) {
-              scPos = i > 0 && media[i - 1] === 0 ? i - 1 : i;
-              break;
-            }
-          }
           if (scPos < 0) {
             // Check if JPEG arrived inside non-0x09 frame
             const soi = media.indexOf(JPEG_SOI);
             const eoi = soi >= 0 ? media.lastIndexOf(JPEG_EOI) : -1;
             if (soi >= 0 && eoi > soi) {
+              decodedVideoFrames += 1;
               this.lastFrameAt = Date.now();
               this.emit('mjpeg', Buffer.from(media.subarray(soi, eoi + 2)));
+            } else if (!loggedFirstDrop) {
+              loggedFirstDrop = true;
+              console.log(
+                `[V380:${this.deviceId}] Dropped video frame type=0x${type.toString(16)} len=${media.length} head=${media.subarray(0, 24).toString('hex')}`
+              );
             }
             continue;
           }
 
           const nalPayload = scPos > 0 ? media.subarray(scPos) : media;
+          decodedVideoFrames += 1;
           this.lastFrameAt = Date.now();
           this.emit('video', nalPayload, {
             isIFrame: type === 0x00 || type === 0x28,
@@ -540,6 +605,13 @@ export class V380Session extends EventEmitter {
     };
 
     sock.on('data', (chunk) => {
+      totalRxBytes += chunk.length;
+      if (!loggedFirstRx) {
+        loggedFirstRx = true;
+        console.log(
+          `[V380:${this.deviceId}] First stream RX len=${chunk.length} head=${chunk.subarray(0, 24).toString('hex')}`
+        );
+      }
       rxBuf = rxBuf.length === 0 ? chunk : Buffer.concat([rxBuf, chunk]);
       try {
         processBuffer();
@@ -556,6 +628,7 @@ export class V380Session extends EventEmitter {
 
     sock.once('close', () => {
       if (!this.running) return;
+      console.log(`[V380:${this.deviceId}] Stream socket closed (rxBytes=${totalRxBytes}, frames=${decodedVideoFrames})`);
       this.emit('status', { state: 'reconnecting', message: 'Stream terputus, menyambung ulang...' });
       this._scheduleReconnect(3000);
     });
@@ -564,6 +637,7 @@ export class V380Session extends EventEmitter {
     this.watchdogTimer = setInterval(() => {
       if (!this.running) return;
       if (Date.now() - this.lastFrameAt > 18000) {
+        console.log(`[V380:${this.deviceId}] Watchdog >18s no frame (rxBytes=${totalRxBytes}, frames=${decodedVideoFrames})`);
         this.emit('status', { state: 'reconnecting', message: 'Tidak ada frame >18d, menyambung ulang...' });
         this._scheduleReconnect(1500);
       }
